@@ -721,7 +721,6 @@ class PreparedCompaction:
             old._pending, self._pending, token.owner = None, token, self
             self._checkpoint_spent, self._unchecked = old._checkpoint_spent, True
         logger.info("prepared compaction: taken over session=%s", sid)
-        _record("taken_over")
 
     def restore(self, compressor: Any, *, store: Any = None) -> None:
         """Read without consuming. Never cache an empty lookup across a publication."""
@@ -1266,7 +1265,6 @@ def release_clients_for_agent(agent: Any) -> None:
             state.discard("agent released", "agent_released")
             return
     logger.info("prepared compaction: left session=%s", compressor._session_id)
-    _record("left")
 
 
 def release_for_agent(agent: Any, *, end_session: bool = False) -> None:
