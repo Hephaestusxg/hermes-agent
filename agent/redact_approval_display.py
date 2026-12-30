@@ -4,6 +4,7 @@ content in it visible. Re-exported by ``agent.redact``."""
 from __future__ import annotations
 
 import re
+import shutil
 import unicodedata
 from collections.abc import Callable
 from itertools import count
@@ -221,45 +222,58 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
     return -1, separators, substitutions
 
 
-_EMPTY_ASSIGNMENT_GATE_RE = re.compile(r"[A-Za-z_]\w*=\s")
-_ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+# ``API_KEY= rm -rf x`` runs ``rm`` with an empty variable, but the masking rules take the next word for the value
+# and hid it (#179755). Writing the value out as ``''`` keeps the word, when it is certain to be a program.
+_EMPTY_ASSIGNMENT_GATE_RE = re.compile(r"(?<!\w)[A-Za-z_]\w*=\s")
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=(.*)", re.DOTALL)
 _SHELL_TOKEN_RE = re.compile(
     r"(?P<comment>(?<![^\s;|&()`])#[^\n]*)|(?P<heredoc><<)|(?P<end>[;|&()`\n])|(?P<blank>[ \t\r]+|\\\n)"
-    r"|(?P<word>(?:\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|<(?!<)|[^\s;|&()`'\"\\<])+)", re.DOTALL)
-_NEXT_WORD_RE = re.compile(r"\s*(\S*)")
+    r"|(?P<word>(?:\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|<(?!<)|[^\s;|&()`'\"\\<])++)", re.DOTALL)
+_NEXT_WORD_RE = re.compile(r"\s*([^\s;|&()`]*)")
 _BEFORE_A_COMMAND = frozenset({"env", "sudo", "time", "nohup", "exec", "command", "if", "then", "else", "elif",
                                "while", "until", "do", "{", "!"})
+# Programs a card names even where this machine has none (a container, another host, Windows).
+_COMMON_PROGRAMS = frozenset("""
+    . apk apt apt-get bash brew bun cargo cat cd chmod chown cmake command cp curl dd deno dnf docker docker-compose
+    echo env eval exec export find gh git go gradle helm java kill kubectl ln ls make mkdir mv mvn mysql nc node nohup
+    npm npx perl php pip pip3 pkill pnpm podman poetry powershell printf psql pwsh pytest python python3 rm rmdir rsync
+    ruby scp sed sh source ssh sudo systemctl tar tee terraform test time touch truncate uv uvx wget xargs yarn zsh
+""".split())
 
 
-def _is_secret_word(word: str, looks_like_key: Callable[[str], bool]) -> bool:
-    if assignment := _ASSIGNMENT_RE.match(word):
-        return looks_like_key(assignment.group(1))
-    word = word.lstrip("#").strip("'\"")
-    parts = word.split("/")
-    return re.search(r"[!#^*?&+]", word) is not None or any(
-        looks_like_key(max(re.split(r"[-_.]", part), key=len))
-        or re.fullmatch(r"[A-Fa-f0-9]{16,}", re.sub(r"[-_.]", "", part)) is not None for part in parts)
+def _names_a_program(word: str, looks_like_key: Callable[[str], bool]) -> bool:
+    """Whether *word* is a known program or a plain path. Anything else may be a secret typed after ``NAME= ``."""
+    if re.fullmatch(r"[\w.+-]+", word):
+        return word in _COMMON_PROGRAMS or shutil.which(word) is not None
+    return (re.fullmatch(r"(?:~|\.{1,2}|/[\w.+-]+)(?:/[\w.+-]+)+", word) is not None
+            and not any(looks_like_key(part) for part in re.split(r"[/._-]", word)))
 
 
 def write_out_empty_variables(command: str, looks_like_key: Callable[[str], bool]) -> str:
+    """*command* with ``''`` as the value of each empty variable that stands before a program, where the shell
+    reads both. Quoted text and everything from the first here-document on stay as they are."""
     if not _EMPTY_ASSIGNMENT_GATE_RE.search(command):
         return command
     empty_ends: list[int] = []
-    starts_command, empty_end, pos = True, 0, 0
+    waiting: list[int] = []  # empty variables whose program has not been read yet
+    starts_command, pos = True, 0
     while (token := _SHELL_TOKEN_RE.match(command, pos)) and token.lastgroup != "heredoc":
         text, pos = token.group(), token.end()
         if token.lastgroup == "end":
-            following = _NEXT_WORD_RE.match(command, pos) if empty_end and text == "\n" else None
-            if following and not _is_secret_word(following.group(1), looks_like_key):
-                empty_ends.append(empty_end)
+            following = _NEXT_WORD_RE.match(command, pos) if waiting and text == "\n" else None
+            if following and _names_a_program(following.group(1), looks_like_key):
+                empty_ends += waiting
             before = command[pos - 2:pos - 1]
             subshell = text == "(" and (before in ("$", "<", ">") or starts_command and before in ("", *" \t\n;|&("))
-            starts_command, empty_end = subshell or text in ";|&\n", 0
+            starts_command, waiting = subshell or text in ";|&\n", []
         elif token.lastgroup == "word":
-            if empty_end and starts_command and not _is_secret_word(text, looks_like_key):
-                empty_ends.append(empty_end)
             assignment = _ASSIGNMENT_RE.fullmatch(text)
-            empty_end = pos if assignment and not assignment.group(2) else 0
+            if assignment and not assignment.group(1):
+                waiting.append(pos)
+            else:
+                if waiting and starts_command and _names_a_program(text, looks_like_key):
+                    empty_ends += waiting
+                waiting = []
             starts_command = starts_command and bool(assignment or text in _BEFORE_A_COMMAND or text.startswith("-"))
     return "''".join(command[a:b] for a, b in zip([0, *empty_ends], [*empty_ends, len(command)], strict=True))
 
