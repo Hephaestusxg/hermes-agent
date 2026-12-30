@@ -4,10 +4,11 @@ content in it visible. Re-exported by ``agent.redact``."""
 from __future__ import annotations
 
 import re
-import shutil
 import unicodedata
 from collections.abc import Callable
 from itertools import count
+
+from hermes_platform.resolver import locate_command
 
 # Approval-prompt display integrity: the copy a human approves must show everything that will run.
 # Code points that render as nothing or as a line break become visible escapes: every control,
@@ -244,7 +245,7 @@ _COMMON_PROGRAMS = frozenset("""
 def _names_a_program(word: str, looks_like_key: Callable[[str], bool]) -> bool:
     """Whether *word* is a known program or a plain path. Anything else may be a secret typed after ``NAME= ``."""
     if re.fullmatch(r"[\w.+-]+", word):
-        return word in _COMMON_PROGRAMS or shutil.which(word) is not None
+        return word in _COMMON_PROGRAMS or bool(locate_command(word).command)
     return (re.fullmatch(r"(?:~|\.{1,2}|/[\w.+-]+)(?:/[\w.+-]+)+", word) is not None
             and not any(looks_like_key(part) for part in re.split(r"[/._-]", word)))
 
