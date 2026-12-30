@@ -40,7 +40,7 @@ class _Preview:
             return None
         if saved is None:
             return None
-        pointer = (f"📎 {self.ref} ({self.tokens} tokens) — archived preview. "
+        pointer = (f"📎 {self.ref} ({self.tokens} tokens) — attached text, saved. "
                    f"Read line ranges with offset and limit using read_file on {saved[1]}")
         return saved[0], pointer
 
