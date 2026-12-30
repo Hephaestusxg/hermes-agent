@@ -221,11 +221,55 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
     return -1, separators, substitutions
 
 
+_EMPTY_ASSIGNMENT_GATE_RE = re.compile(r"[A-Za-z_]\w*=\s")
+_ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+_SHELL_TOKEN_RE = re.compile(
+    r"(?P<comment>(?<![^\s;|&()`])#[^\n]*)|(?P<heredoc><<)|(?P<end>[;|&()`\n])|(?P<blank>[ \t\r]+|\\\n)"
+    r"|(?P<word>(?:\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|<(?!<)|[^\s;|&()`'\"\\<])+)", re.DOTALL)
+_NEXT_WORD_RE = re.compile(r"\s*(\S*)")
+_BEFORE_A_COMMAND = frozenset({"env", "sudo", "time", "nohup", "exec", "command", "if", "then", "else", "elif",
+                               "while", "until", "do", "{", "!"})
+
+
+def _is_secret_word(word: str, looks_like_key: Callable[[str], bool]) -> bool:
+    if assignment := _ASSIGNMENT_RE.match(word):
+        return looks_like_key(assignment.group(1))
+    word = word.lstrip("#").strip("'\"")
+    parts = word.split("/")
+    return re.search(r"[!#^*?&+]", word) is not None or any(
+        looks_like_key(max(re.split(r"[-_.]", part), key=len))
+        or re.fullmatch(r"[A-Fa-f0-9]{16,}", re.sub(r"[-_.]", "", part)) is not None for part in parts)
+
+
+def write_out_empty_variables(command: str, looks_like_key: Callable[[str], bool]) -> str:
+    if not _EMPTY_ASSIGNMENT_GATE_RE.search(command):
+        return command
+    empty_ends: list[int] = []
+    starts_command, empty_end, pos = True, 0, 0
+    while (token := _SHELL_TOKEN_RE.match(command, pos)) and token.lastgroup != "heredoc":
+        text, pos = token.group(), token.end()
+        if token.lastgroup == "end":
+            following = _NEXT_WORD_RE.match(command, pos) if empty_end and text == "\n" else None
+            if following and not _is_secret_word(following.group(1), looks_like_key):
+                empty_ends.append(empty_end)
+            before = command[pos - 2:pos - 1]
+            subshell = text == "(" and (before in ("$", "<", ">") or starts_command and before in ("", *" \t\n;|&("))
+            starts_command, empty_end = subshell or text in ";|&\n", 0
+        elif token.lastgroup == "word":
+            if empty_end and starts_command and not _is_secret_word(text, looks_like_key):
+                empty_ends.append(empty_end)
+            assignment = _ASSIGNMENT_RE.fullmatch(text)
+            empty_end = pos if assignment and not assignment.group(2) else 0
+            starts_command = starts_command and bool(assignment or text in _BEFORE_A_COMMAND or text.startswith("-"))
+    return "''".join(command[a:b] for a, b in zip([0, *empty_ends], [*empty_ends, len(command)], strict=True))
+
+
 def redact_shell_text(text: str, redact: Callable[[str], str]) -> str:
     """*redact* applied to a shell command without losing its separators or substitutions. A command that
     would take too long piece by piece is masked whole, as plain text is."""
-    from agent.redact import _redact_exact_values
+    from agent.redact import _looks_like_opaque_credential, _redact_exact_values
     text = _redact_exact_values(text)  # a registered value may itself hold a separator
+    text = write_out_empty_variables(text, _looks_like_opaque_credential)
     # Only we write the mark: the same text in the command gets a name of that length the command does not use.
     taken = set(re.findall(r"\$\{HERMES_(\d+)_", text))
     own = next(name for n in count() if (name := f"{n:03}") not in taken)
