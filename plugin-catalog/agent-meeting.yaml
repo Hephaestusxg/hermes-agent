@@ -1,0 +1,37 @@
+name: agent-meeting
+repo: https://github.com/Hephaestusxg/agent-meeting-hermes
+sha: 38987e4df125aa878e4b5b41358e67a5c3046aae
+title: Agent Meeting
+description: >-
+  Agent Meeting for Hermes: drives the agent-meeting desktop app (a local-first meeting
+  runtime for AI agents) through its local HTTP API — meeting_open creates a Meet room and
+  brings the bot in, meeting_join joins a call URL or Meet code, meeting_leave hangs up,
+  meeting_status reports callStatus/roomId, meeting_list lists or searches archived meetings
+  (BM25), and meeting_notes returns an archived meeting's minutes (markdown/json/vtt/srt) or
+  a live room transcript. Ships a meeting skill and a `meeting` shell CLI over the same API;
+  once the bot is in a call, agent-meeting's own MCP server handles listening and speaking.
+  Disclosure: talks only to the app on localhost (127.0.0.1:7865, bearer token read from
+  ~/.vibeconferencing/local-tokens) or a base_url you set; requires the agent-meeting app to
+  be installed and running; no external network calls, no Python dependencies, no shell
+  commands beyond the optional CLI copy that install.sh performs when run by hand.
+maintainer: Hephaestusxg
+tier: community
+category: tools
+requires_hermes: ">=0.21.6"
+docs_url: https://github.com/Hephaestusxg/agent-meeting-hermes#readme
+version: "0.1.0"
+platforms:
+  - linux
+  - macos
+  - windows
+capabilities:
+  provides_tools:
+    - meeting_status
+    - meeting_open
+    - meeting_join
+    - meeting_leave
+    - meeting_list
+    - meeting_notes
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
