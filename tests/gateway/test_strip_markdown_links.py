@@ -15,7 +15,6 @@ from plugins.platforms.line.adapter import strip_markdown_preserving_urls
 from plugins.platforms.matrix.adapter import MatrixAdapter
 from plugins.platforms.signal.signal_format import markdown_to_signal
 from plugins.platforms.slack.adapter import SlackAdapter
-from plugins.platforms.sms.adapter import SmsAdapter
 from plugins.platforms.telegram.telegram_split import _strip_mdv2
 
 
@@ -46,7 +45,6 @@ _FORMATTERS = {
     "google_chat": (google_chat_format, "<{url}|{label}>"),
     "line": (strip_markdown_preserving_urls, "{label} ({url})"),
     "irc": (_irc, "{label} ({url})"),
-    "sms": (lambda t: object.__new__(SmsAdapter).format_message(t), "{label}"),
     "matrix": (MatrixAdapter._markdown_to_html_fallback, '<a href="{url}">{label}</a>'),
 }
 
