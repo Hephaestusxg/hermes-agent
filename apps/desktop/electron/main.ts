@@ -74,6 +74,7 @@ import {
   packagedReleaseChannel
 } from './app-version'
 import { installApplicationMenuAfterFirstWindow } from './application-menu-startup'
+import { watchHeldKeys } from './ask-once'
 import { stopBackendChild as stopBackendChildImpl, waitForBackendExit } from './backend-child'
 import {
   execText,
@@ -16289,8 +16290,11 @@ app.whenReady().then(async () => {
   onSessionEnd({
     app,
     powerMonitor,
-    // Ctrl-C can arrive twice.
-    quit: () => quitHold.quitOnce('interrupt'),
+    // A signal is never held, Ctrl-C included.
+    quit: () => {
+      quitHold.confirm()
+      app.quit()
+    },
     settle: reason => {
       settleExit()
       rememberLog(`[quit] the desktop session is ending (${reason})`)
@@ -16389,6 +16393,7 @@ app.whenReady().then(async () => {
 
   installPreviewGuestEscapeHatch()
   installPreviewGuestPreload()
+  watchHeldKeys(app)
   installPreviewPageZoom()
 
   ensureWslWindowsFonts()
@@ -16626,8 +16631,7 @@ function quitIfNoSurfaceLeft() {
       quitInProgress
     })
   ) {
-    // `window-all-closed` tells the same.
-    quitHold.quitOnce('no window left')
+    app.quit()
   }
 }
 
@@ -16768,6 +16772,6 @@ app.on('window-all-closed', () => {
   // full timeout and the user is left with an invisible app (or an uninstall
   // that appears to do nothing).
   if (process.platform !== 'darwin' || isQuittingForHandoff) {
-    quitHold.quitOnce('no window left')
+    app.quit()
   }
 })
