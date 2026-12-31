@@ -37,6 +37,8 @@ export function isRelayGatewayCloseCode(code: number | null | undefined): boolea
 export type WebSocketLike = WebSocket
 
 export interface GatewayClientOptions {
+  /** Read a session's missing frames when one skips past its cursor on an open socket (`catchUpSession`). Off by default. */
+  catchUpLiveGaps?: boolean
   closedErrorMessage?: string
   connectErrorMessage?: string
   connectTimeoutMs?: number
@@ -85,6 +87,8 @@ const isGatewayReady = (event: GatewayEvent): event is GatewayEvent<'gateway.rea
 // Replay fetch after reconnect: bounded so a wedged backend can't hold the
 // guard open; generous enough for a 512-frame ring to drain.
 const REPLAY_REQUEST_TIMEOUT_MS = 10_000
+/** Reads one live catch-up spends on a hole before asking for a snapshot instead. */
+const LIVE_CATCH_UP_READS = 2
 /** Missed events the reconnect's first answer carries: about 5 ms at 100 Mbit/s, 50 ms at 10. */
 const REPLAY_PAGE_BYTES = 64 * 1024
 /** Each further page, once the chat on screen has its first. */
@@ -245,6 +249,10 @@ export class JsonRpcGatewayClient {
   private readonly events = new GatewayEventHub()
   /** Last observed event seq per session_id — drives lossless reconnect replay. */
   private lastSeenSeq = new Map<string, number>()
+  /** Where a later attach snapshot already brought a session past its cursor: those frames are not missing. */
+  private snapshotSeq = new Map<string, { epoch: string; seq: number }>()
+  /** Attaches still waiting for that snapshot, with the session each one asked for. */
+  private pendingAttaches = new Map<Promise<unknown>, unknown>()
   /** Invalidates an interrupted replay so its async cleanup cannot own a replacement socket. */
   private replayGeneration = 0
   /**
@@ -341,6 +349,7 @@ export class JsonRpcGatewayClient {
 
   constructor(options: GatewayClientOptions = {}) {
     this.options = {
+      catchUpLiveGaps: options.catchUpLiveGaps ?? false,
       closedErrorMessage: options.closedErrorMessage ?? 'WebSocket closed',
       connectErrorMessage: options.connectErrorMessage ?? 'WebSocket connection failed',
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
@@ -712,7 +721,27 @@ export class JsonRpcGatewayClient {
       return Promise.reject(notConnected())
     }
 
-    return this.channel.request<T>(method, params, timeoutMs, signal, notConnected)
+    const answer = this.channel.request<T>(method, params, timeoutMs, signal, notConnected)
+
+    if (this.options.catchUpLiveGaps && (method === 'session.resume' || method === 'session.activate')) {
+      void this.noteAttach(params.session_id, answer)
+    }
+
+    return answer
+  }
+
+  /** Remember how far an attach snapshot reaches; the cursor itself never skips events (`seedReplayCursor`). */
+  private async noteAttach(sid: unknown, answer: Promise<unknown>): Promise<void> {
+    this.pendingAttaches.set(answer, sid)
+
+    const snapshot = (await answer.catch(() => null)) as Record<string, unknown> | null
+    const { last_sequence: seq, replay_epoch: epoch, session_id: owner } = snapshot ?? {}
+
+    this.pendingAttaches.delete(answer)
+
+    if (typeof owner === 'string' && typeof epoch === 'string' && typeof seq === 'number') {
+      this.snapshotSeq.set(owner, { epoch, seq })
+    }
   }
 
   private handleEvent(event: GatewayEvent): void {
@@ -750,10 +779,108 @@ export class JsonRpcGatewayClient {
       return
     }
 
+    if (sid && typeof seqValue === 'number' && this.opensLiveGap(sid, seqValue, event.replay_epoch)) {
+      void this.readLiveGap(sid, [event])
+
+      return
+    }
+
     // Parked frames adopt their epoch when flushed, after the replayed gap.
     if (sid) { this.adoptSessionReplayEpoch(sid, event.replay_epoch) }
     this.recordSeq(event)
     this.dispatchEvent(event)
+  }
+
+  /** The seq the next live frame should follow, in a canonical session's own numbering. */
+  private liveCursor(sid: string): number | undefined {
+    const cursor = this.lastSeenSeq.get(sid)
+    const snapshot = this.snapshotSeq.get(sid)
+
+    if (cursor === undefined || !snapshot) {
+      return cursor
+    }
+
+    if (snapshot.seq > cursor && snapshot.epoch === this.replayEpochBySession.get(sid)) {
+      return snapshot.seq
+    }
+
+    this.snapshotSeq.delete(sid)
+
+    return cursor
+  }
+
+  /** True when a live frame skips past the cursor in the same numbering: the frames between were lost. */
+  private opensLiveGap(sid: string, seq: number, epoch: unknown): boolean {
+    if (!this.options.catchUpLiveGaps || !epoch || epoch !== this.replayEpochBySession.get(sid)) {
+      return false
+    }
+
+    const cursor = this.liveCursor(sid)
+
+    // An attach on its way brings its own snapshot of everything before this frame.
+    return cursor !== undefined && seq > cursor + 1 && ![...this.pendingAttaches.values()].includes(sid)
+  }
+
+  /**
+   * Ask one session's owner, on the open socket, for whatever it numbered past this client's cursor.
+   * A lost last frame leaves no hole to notice, so the Desktop calls this for a turn that went quiet;
+   * an answer with nothing newer changes nothing. Never resends anything.
+   */
+  async catchUpSession(sid: string): Promise<void> {
+    const known = this.liveCursor(sid) !== undefined && this.replayEpochBySession.has(sid)
+
+    if (known && !this.replayHold?.has(sid) && ![...this.pendingAttaches.values()].includes(sid)) {
+      await this.readLiveGap(sid, [])
+    }
+  }
+
+  /**
+   * Read one session's missing frames and apply them in order. Only that session's live frames wait
+   * behind the read. Frames that park meanwhile can show a hole the answer did not cover; one still
+   * open after the last read is named as a `session.replay_gap`, never silently skipped.
+   */
+  private async readLiveGap(sid: string, parked: GatewayEvent[]): Promise<void> {
+    const generation = this.replayGeneration
+    let resolve!: (valid: boolean) => void
+
+    const promise = new Promise<boolean>(settle => {
+      resolve = settle
+    })
+
+    this.replayHold ??= new Map()
+    this.replayHold.set(sid, { events: parked, promise, resolve })
+
+    for (let read = 0; read < LIVE_CATCH_UP_READS && (read === 0 || this.heldHole(sid)); read += 1) {
+      await this.fetchSessionReplay(sid, this.liveCursor(sid) ?? 0, generation, false, true)
+
+      if (this.replayGeneration !== generation) {
+        return
+      }
+    }
+
+    try {
+      if (this.heldHole(sid)) {
+        const epoch = this.replayEpochBySession.get(sid)
+
+        this.dispatchEvent({
+          type: 'session.replay_gap',
+          session_id: sid,
+          replay_epoch: epoch,
+          payload: { replay_epoch: epoch }
+        })
+      }
+    } finally {
+      this.finishSessionReplay(sid, generation, false)
+    }
+  }
+
+  /** True when *sid*'s parked frames do not follow its cursor (a `snapshot_required` answer already said so). */
+  private heldHole(sid: string): boolean {
+    const replay = this.replayHold?.get(sid)
+    const cursor = this.liveCursor(sid)
+    const next = replay?.events.find(event => event.seq !== undefined && cursor !== undefined && event.seq > cursor)
+
+    return !!next && !replay?.retireAfterFlush && this.opensLiveGap(sid, next.seq!, next.replay_epoch)
   }
 
   /**
@@ -1132,8 +1259,17 @@ export class JsonRpcGatewayClient {
     }
   }
 
-  /** *partial*: a first page is already applied, so what follows must arrive or be named as a gap. */
-  private async fetchSessionReplay(sid: string, lastSeen: number, replayGeneration: number, partial = false): Promise<void> {
+  /**
+   * *partial*: a first page is already applied, so what follows must arrive or be named as a gap.
+   * *keepHold*: the caller releases the session's parked frames itself (`readLiveGap`).
+   */
+  private async fetchSessionReplay(
+    sid: string,
+    lastSeen: number,
+    replayGeneration: number,
+    partial = false,
+    keepHold = false
+  ): Promise<void> {
     if (this.replayGeneration !== replayGeneration) {
       return
     }
@@ -1211,7 +1347,9 @@ export class JsonRpcGatewayClient {
         retireCursor = true
       }
     } finally {
-      this.finishSessionReplay(sid, replayGeneration, retireCursor)
+      if (!keepHold) {
+        this.finishSessionReplay(sid, replayGeneration, retireCursor)
+      }
     }
   }
 
