@@ -473,6 +473,11 @@ def settle_unrecovered_error(
             if _ladder["action"] == "continue":
                 retry_count = 0
             return _verdict(_ladder["action"], _ladder.get("result"))
+        from agent.fallback_cooldown import has_passed_over_fallback
+        if not _hook_declines_fallback and has_passed_over_fallback(agent) and (_switched := activate_fallback_transition(
+                agent, FallbackResume.RESTART_ATTEMPT, retry=_retry, reason=classified.reason, last_resort=True)) is not None:
+            retry_count, compression_attempts = _switched.restart_counters
+            return _verdict("break")
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", record_answer_text(agent, max_retries_exhausted_result(
             agent, api_error, classified, attempts=attempts_made, is_rate_limited=is_rate_limited,
