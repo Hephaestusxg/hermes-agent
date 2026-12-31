@@ -4287,6 +4287,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       resetZoom: (percent: number) => string
       goBack: string
       goForward: string
+      expand: string
+      restoreSize: string
       reload: string
       address: string
       addressPlaceholder: string
