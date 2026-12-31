@@ -242,11 +242,18 @@ _COMMON_PROGRAMS = frozenset("""
 """.split())
 
 
+_SCRIPT_NAME_RE = re.compile(r"[\w.+-]+\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|exe)")
+
+
 def _names_a_program(word: str, looks_like_key: Callable[[str], bool]) -> bool:
-    """Whether *word* is a known program or a plain path. Anything else may be a secret typed after ``NAME= ``."""
+    """Whether *word* is a known program, or a path to one or to a script. Anything else may be a secret typed
+    after ``NAME= ``: base64 can look like a path, too."""
     if re.fullmatch(r"[\w.+-]+", word):
         return word in _COMMON_PROGRAMS or bool(locate_command(word).command)
+    name = word.rpartition("/")[2]
     return (re.fullmatch(r"(?:~|\.{1,2}|/[\w.+-]+)(?:/[\w.+-]+)+", word) is not None
+            and (name in _COMMON_PROGRAMS or _SCRIPT_NAME_RE.fullmatch(name) is not None
+                 or bool(locate_command(word).command))
             and not any(looks_like_key(part) for part in re.split(r"[/._-]", word)))
 
 
